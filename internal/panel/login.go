@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -114,18 +115,15 @@ func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json
 }
 
 // loginStart 发起设备授权：POST auth/state 拿授权 URL。
-// body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
+// body 可带 {"realm":"global","user_id":"aistaff-user"}（缺省 cn / 空 user_id）；
+// state 会话记 realm 与 user_id，poll 完成后原样回显 user_id，供 aistaff 建立绑定关系。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
-	realm := "cn"
-	if r.Body != nil {
-		var reqBody struct {
-			Realm string `json:"realm"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&reqBody); err == nil {
-			if reqBody.Realm == "global" {
-				realm = "global"
-			}
-		}
+	realm, userID := loginStartParams(r)
+	// aistaff 走内网入口时必须带 user_id：账号要绑定到具体的人，否则完成回调
+	// 无法建立归属关系。面板入口不要求（面板是单管理员视角）。
+	if userID == "" && strings.HasPrefix(r.URL.Path, "/internal/") {
+		writeErr(w, http.StatusBadRequest, "missing user_id（aistaff 需传当前用户标识）")
+		return
 	}
 	epState, _, _, origin := loginEndpoints(realm)
 	data, status, err := doJSON(http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
@@ -143,39 +141,155 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	p.loginMu.Lock()
 	// 顺手回收过期会话，防"开弹窗走开"的 state 滞留。
+	p.pruneLoginsLocked()
+	p.logins[st.State] = &loginSession{created: time.Now(), realm: realm, userID: userID}
+	p.loginMu.Unlock()
+	log.Printf("panel: 发起 OAuth 添加账号 realm=%s user=%q（state=%s...）", realm, userID, st.State[:min(8, len(st.State))])
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"url":        st.AuthURL,
+		"state":      st.State,
+		"realm":      realm,
+		"expires_in": int(loginTTL.Seconds()),
+	})
+}
+
+// loginStartParams 解析 start 请求体：realm 只认 global（其余回落 cn）；
+// user_id 兼容字符串与数字两种写法（aistaff 的用户标识可能是 "u123"，也可能是 123）。
+func loginStartParams(r *http.Request) (realm, userID string) {
+	realm = "cn"
+	if r.Body == nil {
+		return realm, ""
+	}
+	var reqBody struct {
+		Realm  string          `json:"realm"`
+		UserID json.RawMessage `json:"user_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&reqBody); err != nil {
+		return realm, ""
+	}
+	if reqBody.Realm == "global" {
+		realm = "global"
+	}
+	if len(reqBody.UserID) == 0 {
+		return realm, ""
+	}
+	var s string
+	if err := json.Unmarshal(reqBody.UserID, &s); err == nil {
+		return realm, normalizeUserID(s)
+	}
+	var n json.Number
+	if err := json.Unmarshal(reqBody.UserID, &n); err == nil {
+		return realm, normalizeUserID(n.String())
+	}
+	return realm, ""
+}
+
+// normalizeUserID 清洗调用方用户标识：去首尾空白、剔除控制字符、限长 128 字符。
+// user_id 只用于回显/日志，不参与任何路径拼接或路由，这里仅做防御性收敛。
+func normalizeUserID(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 128 {
+		s = string(r[:128])
+	}
+	return s
+}
+
+// pruneLoginsLocked 回收过期/已完成的授权会话。调用方必须已持 p.loginMu。
+func (p *Panel) pruneLoginsLocked() {
+	now := time.Now()
 	for s, sess := range p.logins {
-		if time.Since(sess.created) > loginTTL {
+		// 正在轮询的会话不回收：pollLoginOnce 完成后还会回写 done/result。
+		if sess.polling {
+			continue
+		}
+		if sess.done {
+			if now.Sub(sess.completedAt) > loginResultTTL {
+				delete(p.logins, s)
+			}
+			continue
+		}
+		if now.Sub(sess.created) > loginTTL {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm}
-	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
 }
 
 // loginPoll 轮询登录态。未完成 → {done:false}；完成 → 建凭证、落盘、热加载、签到。
+//
+// 幂等设计：成功结果在 loginResultTTL 内缓存，同一 state 重复 poll 返回同一份
+// 结果（不再 404）；同一 state 的并发 poll 由 polling 标记串行化，后到者拿
+// {done:false,message:"processing"}，下一个 5s 周期自然读到缓存结果。
 func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	if state == "" {
 		writeErr(w, http.StatusBadRequest, "missing state")
 		return
 	}
+
 	p.loginMu.Lock()
-	sess, known := p.logins[state]
-	p.loginMu.Unlock()
-	if !known {
+	// 轮询路径也顺带回收：aistaff 高频轮询时，过期/已完成会话不会一直滞留内存。
+	p.pruneLoginsLocked()
+	sess := p.logins[state]
+	if sess == nil {
+		p.loginMu.Unlock()
 		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
 		return
 	}
-	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
+	if sess.done {
+		res := sess.result
+		p.loginMu.Unlock()
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	if sess.polling {
+		p.loginMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "processing"})
+		return
+	}
+	if time.Since(sess.created) > loginTTL {
+		delete(p.logins, state)
+		p.loginMu.Unlock()
+		// 与历史行为保持一致：过期 state 统一按 404 返回，不新增状态码，
+		// 避免影响面板前端既有错误分支。
+		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
+		return
+	}
+	sess.polling = true
+	realm, userID := sess.realm, sess.userID
+	p.loginMu.Unlock()
+
+	res, status := p.pollLoginOnce(state, realm, userID)
+
+	p.loginMu.Lock()
+	if cur := p.logins[state]; cur != nil {
+		cur.polling = false
+		if status == http.StatusOK && res["done"] == true {
+			cur.done = true
+			cur.result = res
+			cur.completedAt = time.Now()
+		}
+	}
+	p.loginMu.Unlock()
+	writeJSON(w, status, res)
+}
+
+// pollLoginOnce 真正打上游的一次轮询：取 token、查账号、落盘、热加载、签到。
+// 不读写 p.loginMu（会话的并发控制由 loginPoll 负责），返回 (响应体, HTTP 状态)。
+func (p *Panel) pollLoginOnce(state, realm, userID string) (map[string]any, int) {
+	_, epToken, epAcct, origin := loginEndpoints(realm)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
 	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, "", nil, origin)
 	if err != nil {
-		// pending / 未完成：面板前端继续轮询。
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
-		return
+		// pending / 未完成：调用方继续轮询。
+		return map[string]any{"done": false, "message": err.Error()}, http.StatusOK
 	}
 	var tok struct {
 		AccessToken  string `json:"accessToken"`
@@ -184,8 +298,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		Domain       string `json:"domain"`
 	}
 	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "waiting for login"})
-		return
+		return map[string]any{"done": false, "message": "waiting for login"}, http.StatusOK
 	}
 
 	// 完成：取 uid/nickname（失败不阻塞，仅缺展示名）。
@@ -198,21 +311,18 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(acctRaw, &acct)
 	}
 	if acct.UID == "" {
-		writeErr(w, http.StatusBadGateway, "login done but no uid（token 已发但账号信息获取失败，请重试）")
-		return
+		return errBody("login done but no uid（token 已发但账号信息获取失败，请重试）"), http.StatusBadGateway
 	}
 	// UID 来自上游响应，未经校验就用于拼文件名会被路径穿越利用
 	// （filepath.Join("./auths", "workbuddy-../../evil.json") → auths/evil.json）。
 	// UID 是腾讯侧账号标识，实测为 UUID（十六进制与连字符），故只放行 [A-Za-z0-9_-]。
 	if !validUID(acct.UID) {
-		writeErr(w, http.StatusBadGateway, "上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）")
-		return
+		return errBody("上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）"), http.StatusBadGateway
 	}
 
 	// 凭证落盘（嵌套形，与 auths/ 目录既有格式一致）→ 热加载进池。
 	if err := os.MkdirAll(p.cfg.AuthDir, 0o755); err != nil {
-		writeErr(w, http.StatusInternalServerError, "mkdir auth dir: "+err.Error())
-		return
+		return errBody("mkdir auth dir: " + err.Error()), http.StatusInternalServerError
 	}
 	a := &auth.Auth{
 		AccessToken:  tok.AccessToken,
@@ -225,18 +335,16 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	// global 登录：落盘 auth.realm=global（Realm() 按此判域；不写则依赖 domain 后缀回落）。
-	if sess.realm == "global" {
+	if realm == "global" {
 		if _, err := auth.BackfillRealmFor(a, "global"); err != nil {
-			writeErr(w, http.StatusInternalServerError, "set realm: "+err.Error())
-			return
+			return errBody("set realm: " + err.Error()), http.StatusInternalServerError
 		}
 	} else {
 		// CN 也显式补 realm 键（幂等），让 auth 文件形态统一（与 LoadDir 存量迁移对齐）。
 		_, _ = a.BackfillRealm()
 	}
 	if err := a.SaveAtomic(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
-		return
+		return errBody("save auth: " + err.Error()), http.StatusInternalServerError
 	}
 	p.cfg.Pool.Add(a)
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
@@ -247,7 +355,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	checkinMsg := ""
 	remain := int64(-1)
 	total := int64(0)
-	if sess.realm == "global" {
+	if realm == "global" {
 		// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
 		// 失败不阻断登录结果（auth 已落盘），只在返回字段里体现。
 		if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
@@ -276,25 +384,31 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
 	}
 
-	p.loginMu.Lock()
-	delete(p.logins, state)
-	p.loginMu.Unlock()
-	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
+	// 注意：这里不再 delete(p.logins, state)。成功结果由 loginPoll 缓存
+	// loginResultTTL，保证 5s 轮询的重试/并发请求拿到同一份 done 响应。
+	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s user=%q（免重启生效）",
+		acct.UID, acct.Nickname, realm, userID)
 	// 企业切换会话预警：该形态下 /v2/report 行为事件被上游静默丢弃（200 不计分），
 	// 成长任务全部无法点亮（签到/列表/额度/领养照常）。当场给出修复路径，
 	// 避免用户事后对着「已上报但进度 0/x」排查（见 auth.IsEnterpriseSession）。
 	if a.IsEnterpriseSession() && !a.IsEnterprise() {
 		log.Printf("panel: WARN uid=%s 的凭证为企业切换会话（token_source=enterprise_switch）：成长任务行为事件会被上游静默丢弃；建议移除该账号，在浏览器退出企业切换（个人身份）后重新登录", acct.UID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return map[string]any{
 		"done":            true,
 		"uid":             acct.UID,
 		"nickname":        acct.Nickname,
-		"realm":           sess.realm,
+		"realm":           realm,
+		"user_id":         userID,
 		"credits":         remain,
 		"credits_total":   total,
 		"checkin_message": checkinMsg,
-	})
+	}, http.StatusOK
+}
+
+// errBody 构造与 writeErr 同形的错误响应体（供返回 (map, status) 的路径使用）。
+func errBody(msg string) map[string]any {
+	return map[string]any{"ok": false, "error": msg}
 }
 
 // joinMsg 拼接 login 完成后的提示消息（多段用「；」连接，空段跳过）。

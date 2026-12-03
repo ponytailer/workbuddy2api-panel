@@ -82,7 +82,7 @@ type Panel struct {
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
 	loginMu sync.Mutex
-	logins  map[string]loginSession
+	logins  map[string]*loginSession
 
 	// taskMu/taskLocks 一键完成任务的 per-account 互斥：同一账号的任务动作
 	// （单任务 / 全量）同时只允许一条在跑。重复点击直接返回 409"仍在执行"，
@@ -125,10 +125,28 @@ func (p *Panel) unlockAccount(uid string) {
 // 防止"开了添加账号弹窗就走开"的会话永久滞留。
 const loginTTL = 15 * time.Minute
 
-// loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
+// loginResultTTL 完成结果在内存里的保留时长。
+//
+// poll 成功后不再立刻删除 state：aistaff 每 5s 轮询一次，网络超时重试、两次
+// 轮询撞在一起都会重复请求同一 state。若成功即删，后来的请求会拿到 404，
+// 调用方会把"已添加成功"误判成失败。保留一小段时间让 poll 幂等。
+const loginResultTTL = 2 * time.Minute
+
+// loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）
+// + 调用方用户标识（aistaff 的 user_id，仅透传回显，不参与网关路由）。
 type loginSession struct {
 	created time.Time
-	realm   string // "cn" / "global"，缺省 cn
+	realm   string
+	userID  string
+
+	// polling 串行化同一 state 的并发轮询：上游 auth/token 在用户授权后
+	// 每次都会返回 token，两个 poll 同时进来会重复落盘、重复签到。
+	polling bool
+
+	// done/result/completedAt 完成结果缓存（loginResultTTL 内可重复读取）。
+	done        bool
+	result      map[string]any
+	completedAt time.Time
 }
 
 // New 构建面板。
@@ -141,7 +159,7 @@ func New(cfg Config) *Panel {
 		mux:     http.NewServeMux(),
 		started: time.Now(),
 		logs:    NewRing(500),
-		logins:  map[string]loginSession{},
+		logins:  map[string]*loginSession{},
 	}
 	p.routes()
 	return p
@@ -164,6 +182,15 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
+
+	// 内网接入（aistaff）：只开设备授权 start/poll 两条，**不鉴权**（仅监听内网时使用）。
+	// 与面板路由刻意分开：面板的账号运维（disable/remove/checkin...）仍全部带鉴权，
+	// 这里不暴露任何写账号池的能力，最坏情况只是有人发起一次授权、往池里加号。
+	// CORS 一并放开：aistaff 前端可能跨域直连（无 Cookie/无凭证，* 不构成提权）。
+	p.mux.HandleFunc("POST /internal/v1/oauth/start", p.internalCORS(p.loginStart))
+	p.mux.HandleFunc("GET /internal/v1/oauth/poll", p.internalCORS(p.loginPoll))
+	p.mux.HandleFunc("OPTIONS /internal/v1/oauth/start", p.internalCORS(p.loginStart))
+	p.mux.HandleFunc("OPTIONS /internal/v1/oauth/poll", p.internalCORS(p.loginPoll))
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.withAuth(p.importCockpit))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.withAuth(p.accountRevive))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
@@ -212,6 +239,23 @@ func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !httpauth.VerifyBearer(r, p.apiKey()) {
 			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// internalCORS 给内网接入端点加最小 CORS 头并吞掉预检请求。
+// 这两条端点本身免鉴权（不带 Cookie / Authorization），所以 Allow-Origin: * 不构成
+// 凭证泄露；加它的唯一目的是让 aistaff 前端可以按需跨域直连，而不是强依赖后端代理。
+func (p *Panel) internalCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Max-Age", "600")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		next(w, r)
@@ -278,8 +322,8 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"model_locks": p.cfg.Pool.ModelLockView(),
 		// 到期提醒快照的节奏与年龄：界面轮询是 5 秒级，但卡片数据只随余额后台刷新
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
-		"balance_refresh_sec":    p.balanceRefreshSec(),
-		"balance_refreshed_at":   p.balanceRefreshedAt(),
+		"balance_refresh_sec":  p.balanceRefreshSec(),
+		"balance_refreshed_at": p.balanceRefreshedAt(),
 	})
 }
 

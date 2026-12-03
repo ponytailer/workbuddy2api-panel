@@ -149,6 +149,9 @@ func NewHandler(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.Panel != nil {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
+		// 内网接入（aistaff）：授权 start/poll 免鉴权，仅暴露 /internal/v1/oauth/*，
+		// 面板其余接口仍走各自 withAuth。挂到 panel 是因为登录会话状态在 panel 进程内。
+		h.mux.Handle("/internal/", cfg.Panel)
 	}
 	return h
 }
