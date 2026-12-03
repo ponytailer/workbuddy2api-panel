@@ -782,17 +782,20 @@ http://127.0.0.1:7863/panel/
 
 账号运维操作均落到池既有入口（`Revive`/`Disable`/`Remove` 等），与 `/status` 观测口径一致。
 
-**内网接入（aistaff）**：`/internal/v1/oauth/*` 是唯一免鉴权入口，只做设备授权，**不暴露任何账号运维能力**：
+**内网接入（aistaff）**：`/internal/v1/*` 是唯一免鉴权入口，只做设备授权与账号查/删，**不暴露面板的运维能力**（disable/checkin/config 等仍全部鉴权）：
 
 | 端点 | 说明 |
 |---|---|
 | `POST /internal/v1/oauth/start` | body `{"realm":"cn","user_id":"<aistaff 用户标识>"}`（`user_id` 必填，`realm` 可选）；返回 `{state,url,realm,expires_in}`，`url` 交给用户浏览器打开 |
 | `GET /internal/v1/oauth/poll?state=<state>` | 未完成 `{done:false}`；完成 `{done:true,uid,nickname,realm,user_id,credits,credits_total,checkin_message}`；state 不存在/过期 404 |
+| `GET /internal/v1/accounts/{uid}` | 查账号是否还在池里：`{ok:true,exists:true,uid,nickname,realm,credits,credits_total}`；查不到返回 `200 {exists:false}`（**不是 404**，避免调用方误判成 state 过期） |
+| `DELETE /internal/v1/accounts/{uid}` | 解绑用：出池 + 删除 `auths/` 凭证文件；幂等，号不在池里返回 `200 {removed:false}` |
 
 - 建议 5s 轮询；`done:true` 后凭证已落盘并热加载进池，无需重启。
 - 成功结果保留 2 分钟，重复/并发 poll 幂等；同一 state 并发请求返回 `{done:false,message:"processing"}`。
 - **授权会话在进程内存**：多副本部署需粘性会话（同一 state 的 start/poll 落到同一实例），进程重启会丢失进行中的授权。
-- `user_id` 仅透传回显，用于 aistaff 侧建立「用户 ↔ WorkBuddy uid」绑定；账号池路由仍是全局的。
+- `user_id` 仅透传回显；「谁绑了哪个号」由 aistaff 记录，面板不知道归属。
+- 开放 `DELETE` 是有意为之：aistaff 的「解绑」必须能让账号真正离开池，否则用户解绑后平台还在替他跑签到。归属校验在 aistaff 侧（只有绑定了该 uid 的用户能解绑），面板只认 uid，因此 `/internal/` 必须只监听内网。
 
 **安全响应头**：面板页面与全部 `/panel/api/*` 响应统一带 `Content-Security-Policy`（`default-src 'none'`，脚本仅同源，`frame-ancestors 'none'` 禁嵌套）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 等；前端脚本独立为同源 `app.js`，不含内联脚本与内联事件处理器。
 

@@ -191,6 +191,10 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /internal/v1/oauth/poll", p.internalCORS(p.loginPoll))
 	p.mux.HandleFunc("OPTIONS /internal/v1/oauth/start", p.internalCORS(p.loginStart))
 	p.mux.HandleFunc("OPTIONS /internal/v1/oauth/poll", p.internalCORS(p.loginPoll))
+	// 账号查/删：aistaff 判断「已绑定的号还在不在」与「解绑要删掉这个号」。
+	p.mux.HandleFunc("GET /internal/v1/accounts/{uid}", p.internalCORS(p.internalAccountStatus))
+	p.mux.HandleFunc("DELETE /internal/v1/accounts/{uid}", p.internalCORS(p.internalAccountRemove))
+	p.mux.HandleFunc("OPTIONS /internal/v1/accounts/{uid}", p.internalCORS(p.internalAccountStatus))
 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.withAuth(p.importCockpit))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.withAuth(p.accountRevive))
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
@@ -251,7 +255,7 @@ func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
 func (p *Panel) internalCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		w.Header().Set("Access-Control-Max-Age", "600")
 		if r.Method == http.MethodOptions {
@@ -733,19 +737,28 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credits": remain, "credits_total": total})
 }
 
+// removeAccountByUID 把账号移出池（立即落盘 state）并删除凭证文件。
+// uid 不存在返回 (nil, "")；文件删除失败时第二返回值非空（账号已出池，不可回滚）。
+func (p *Panel) removeAccountByUID(uid string) (*auth.Auth, string) {
+	a := p.cfg.Pool.Remove(uid)
+	if a == nil {
+		return nil, ""
+	}
+	if a.FilePath != "" {
+		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
+			return a, err.Error()
+		}
+	}
+	return a, ""
+}
+
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	a := p.cfg.Pool.Remove(uid)
+	a, fileMsg := p.removeAccountByUID(uid)
 	if a == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
-	}
-	fileMsg := ""
-	if a.FilePath != "" {
-		if err := os.Remove(a.FilePath); err != nil && !os.IsNotExist(err) {
-			fileMsg = err.Error()
-		}
 	}
 	if fileMsg != "" {
 		log.Printf("panel: remove uid=%s（auth 文件删除失败: %s）", uid, fileMsg)
